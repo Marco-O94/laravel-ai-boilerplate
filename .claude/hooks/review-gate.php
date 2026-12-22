@@ -15,7 +15,7 @@
 
 // Only at the start of a command and not in quotes: a text that mentions "git push" publishes nothing.
 const PUBLISHES = <<<'REGEX'
-~(?:\\.|(?<!\S)\#[^\n]*|"(?:[^"\\]|\\.)*"|'[^']*')(*SKIP)(*F) | (?:^|[;&|({`\n])\s*
+~(?:\\.|(?<!\S)\#[^\n]*|"(?:[^"\\]++|\\.)*+"|'[^']*')(*SKIP)(*F) | (?:^|[;&|({`\n])\s*
 (?:(?:
     \w+=(?:"[^"]*"|'[^']*'|\S*) | (?:sudo|env)(?:\s+-\S+)* | !|if|elif|while|until|eval|time|command|exec|nohup|then|do|else|php|(?:\S*/)?sail | timeout\s+\S+
     | (?:npx|bunx|pnpx|(?:pnpm|yarn)\s+dlx)(?:\s+-\S+)* | (?:bash|sh|zsh)(?:\s+-\w+)*
@@ -25,9 +25,9 @@ const PUBLISHES = <<<'REGEX'
     git (?:\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|-\S+))* \s+push\b (?<push>[^;&|\n]*)
     | gh (?:\s+-\S+\s+\S+)* \s+(?:
         pr (?:\s+-\S+\s+\S+)* \s+(?:create|merge)\b
-        | release\s+create\b | workflow\s+run\b | repo\s+create\b.*--push\b
-        | api\b (?![^;&|\n]*(?:-X|--method)[\s=]*GET) (?!.*\bgraphql\b(?!.*\bmutation\b))
-            (?=.*(?:(?:-X|--method)[\s=]*(?:PUT|POST|PATCH)|\s-[fF]|\s--(?:raw-)?field\b|\s--input\b)) .*(?:/merges?\b|mergePullRequest|AutoMerge|/refs|/contents|/releases|/dispatches)
+        | release\s+create\b | workflow\s+run\b | repo\s+create\b[^;&|\n]*--push\b
+        | api\b (?![^;&|\n]*(?:-X|--method)[\s=]*GET) (?![^;&|\n]*\bgraphql\b(?![^;&|\n]*\bmutation\b))
+            (?=[^;&|\n]*(?:(?:-X|--method)[\s=]*(?:PUT|POST|PATCH)|\s-[fF]|\s--(?:raw-)?field\b|\s--input\b)) [^;&|\n]*(?:/merges?\b|mergePullRequest|AutoMerge|/refs|/contents|/releases|/dispatches)
     )
     | glab\s+mr\s+(?:create|merge)\b
     | (?:cloud|vapor|forge|fly|flyctl|netlify|railway|wrangler|dep|artisan) (?:@\S+)? (?:\s+-\S+)* (?:\s+pages)? \s+(?:deploy|ship)(?![\w:-])
@@ -75,6 +75,12 @@ if (in_array($tool, ['Bash', 'PowerShell'], true)) {
         // A command in quotes still runs: "$(git push)".
         '~"\$\(([^"()]*)\)"~',
     ], [' ', '$3', "$1\n$3\n", '$($1)'], $command) ?? $command;
+    // A separator in quotes does not end a command. PUBLISHES cannot tell: with quotes in its loops, long commands exceed the limits of PCRE.
+    $command = preg_replace_callback(
+        '~\\\\.|(?<!\S)#[^\n]*|"(?:[^"\\\\]++|\\\\.)*+"|\'[^\']*\'~s',
+        fn (array $match): string => $match[0][0] === '#' ? $match[0] : strtr($match[0], ";&|\n", '    '),
+        $command,
+    ) ?? $command;
 
     if (! preg_match_all(PUBLISHES, $command, $matches, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL)) {
         exit(0);
@@ -153,6 +159,8 @@ foreach ($updates as $words) {
     }
 }
 
+// The text of a merge can hold numbers and names that are not what it merges.
+$command = preg_replace('~\s(?:-[bt]|--(?:body|subject|message|squash-message))[\s=]*(?:"(?:[^"\\\\]++|\\\\.)*+"|\'[^\']*\')~s', ' ', $command) ?? $command;
 $isMerge = preg_match('~\b[pm]r(?:\s+-\S+\s+\S+)*\s+merge\b|/merge\b~', $command) || str_contains($tool, 'merge');
 $pull = $input['pullNumber'] ?? $input['pull_number'] ?? $input['merge_request_iid'] ?? null;
 
