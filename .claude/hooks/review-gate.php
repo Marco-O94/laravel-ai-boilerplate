@@ -15,7 +15,7 @@
 
 // Only at the start of a command and not in quotes: a text that mentions "git push" publishes nothing.
 const PUBLISHES = <<<'REGEX'
-~(?:"(?:[^"\\]|\\.)*"|'[^']*')(*SKIP)(*F) | (?:^|[;&|({`\n])\s*
+~(?:\\.|(?<!\S)\#[^\n]*|"(?:[^"\\]|\\.)*"|'[^']*')(*SKIP)(*F) | (?:^|[;&|({`\n])\s*
 (?:(?:
     \w+=(?:"[^"]*"|'[^']*'|\S*) | (?:sudo|env)(?:\s+-\S+)* | !|if|elif|while|until|eval|time|command|exec|nohup|then|do|else|php|(?:\S*/)?sail | timeout\s+\S+
     | (?:npx|bunx|pnpx|(?:pnpm|yarn)\s+dlx)(?:\s+-\S+)* | (?:bash|sh|zsh)(?:\s+-\w+)*
@@ -26,8 +26,8 @@ const PUBLISHES = <<<'REGEX'
     | gh (?:\s+-\S+\s+\S+)* \s+(?:
         pr (?:\s+-\S+\s+\S+)* \s+(?:create|merge)\b
         | release\s+create\b | workflow\s+run\b | repo\s+create\b.*--push\b
-        | api\b (?!.*(?:-X|--method)[\s=]*GET) (?!.*\bgraphql\b(?!.*\bmutation\b))
-            (?=.*(?:(?:-X|--method)[\s=]*(?:PUT|POST|PATCH)|\s-[fF]|\s--(?:raw-)?field\b|\s--input\b)) .*(?:merge|/refs|/contents|/releases|/dispatches)
+        | api\b (?![^;&|\n]*(?:-X|--method)[\s=]*GET) (?!.*\bgraphql\b(?!.*\bmutation\b))
+            (?=.*(?:(?:-X|--method)[\s=]*(?:PUT|POST|PATCH)|\s-[fF]|\s--(?:raw-)?field\b|\s--input\b)) .*(?:/merges?\b|mergePullRequest|AutoMerge|/refs|/contents|/releases|/dispatches)
     )
     | glab\s+mr\s+(?:create|merge)\b
     | (?:cloud|vapor|forge|fly|flyctl|netlify|railway|wrangler|dep|artisan) (?:@\S+)? (?:\s+-\S+)* (?:\s+pages)? \s+(?:deploy|ship)(?![\w:-])
@@ -72,7 +72,9 @@ if (in_array($tool, ['Bash', 'PowerShell'], true)) {
         '~(?<![\w.-])(?:ba|z)?sh(?!\S)[^\n;&|]*<<(*SKIP)(*F)|<<-?\s*(["\']?)(\w+)\1([^\n]*)(?:\n.*?)??\n\s*\2\b~s',
         // What a shell gets in quotes are commands.
         '~((?<![\w.-])(?:(?:ba|z)?sh\b[^\n;&|"\']*\s-\w*c|eval)\s+)(["\'])(.*?)(?<!\\\\)\2~s',
-    ], [' ', '$3', "$1\n$3\n"], $command) ?? $command;
+        // A command in quotes still runs: "$(git push)".
+        '~"\$\(([^"()]*)\)"~',
+    ], [' ', '$3', "$1\n$3\n", '$($1)'], $command) ?? $command;
 
     if (! preg_match_all(PUBLISHES, $command, $matches, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL)) {
         exit(0);
@@ -151,11 +153,19 @@ foreach ($updates as $words) {
     }
 }
 
-$isMerge = preg_match('~\b[pm]r\b[^;&|\n]*\bmerge\b|/merge\b~', $command) || str_contains($tool, 'merge');
+$isMerge = preg_match('~\b[pm]r(?:\s+-\S+\s+\S+)*\s+merge\b|/merge\b~', $command) || str_contains($tool, 'merge');
 $pull = $input['pullNumber'] ?? $input['pull_number'] ?? $input['merge_request_iid'] ?? null;
 
-if ($pull === null && preg_match('~\b[pm]r\b[^;&|\n]*\bmerge\b[^;&|\n]*?[\s/](\d+)(?![\w-])|/pulls/(\d+)/merge\b~', $command, $match)) {
+if ($pull === null && preg_match('~\b[pm]r(?:\s+-\S+\s+\S+)*\s+merge\b[^;&|\n]*?[\s/](\d+)(?![\w-])|/pulls/(\d+)/merge\b~', $command, $match)) {
     $pull = end($match);
+}
+
+if ($pull === null && preg_match('~\b[pm]r(?:\s+-\S+\s+\S+)*\s+merge\b([^;&|\n]*)~', $command, $match)) {
+    foreach (preg_split('/[\s"\']+/', $match[1], -1, PREG_SPLIT_NO_EMPTY) as $word) {
+        if (! in_array(git('rev-parse --verify '.escapeshellarg('refs/remotes/origin/'.$word)), [null, $head], true)) {
+            refuse("Not published: this merges $word, but the checks see only the current commit. Run \"git switch $word\" and \"git pull\" first, in a command of their own.");
+        }
+    }
 }
 
 if ($isMerge && $pull !== null) {

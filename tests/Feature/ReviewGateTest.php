@@ -42,6 +42,7 @@ class ReviewGateTest extends TestCase
             'cat deploy.sh', 'git add deploy.sh', 'npm run build', 'gh pr view 1', 'gh api repos/a/b/pulls/1/merge', 'cloud deploy:monitor', 'vercel logs',
             "git commit -F - <<'EOF'\nDocument\ngit push\nEOF", "git commit -m \"\$(cat <<'EOF'\nDocument\ngit push\nEOF\n)\"",
             'grep -rn "npm run build\|git push" .', 'git commit -m "Refuse to publish (git push)"', "git commit -m 'Title\n\ngit push'",
+            'echo a # (git push)', 'gh api repos/a/b/issues/3/comments -f body="Ready to merge"',
             'gh api -X GET repos/a/b/contents/c -f ref=main', "gh api graphql -f query='{ mergeable }'", "cat > run.sh <<'EOF'\ngit push\nEOF",
         ];
 
@@ -67,6 +68,8 @@ class ReviewGateTest extends TestCase
             'bash -lc "cd . && git push"', 'bash -c "true" && git push origin "main"', 'if ! git push; then true; fi', 'until git push; do true; done', 'eval "git push"',
             "git \\\n push", 'sudo -E git push', 'gh api repos/a/b/releases -f tag_name=v1', 'cloud -n deploy',
             "gh api graphql -f query='mutation { mergePullRequest }'",
+            "# Let's push\ngit push && echo 'done'", "git commit -m 'it'\\''s done' && git push origin 'main'", 'out="$(git push 2>&1)"; echo "$out"',
+            'gh api -X PUT repos/a/b/pulls/1/merge && gh api -X GET repos/a/b',
             'if true; then git push; fi', '{ git push; }', 'vendor/bin/sail npm run deploy', 'npm run deploy:staging',
         ];
 
@@ -99,6 +102,9 @@ class ReviewGateTest extends TestCase
         $this->assertStringContainsString('the pull request 7', (string) $this->refusal('gh pr merge 7 --squash'));
         $this->assertStringContainsString('the pull request 7', (string) $this->refusal('gh api -X PUT repos/a/b/pulls/7/merge'));
         $this->assertStringContainsString('the pull request 7', (string) $this->refusal('', 'mcp__github__merge_pull_request', input: ['pullNumber' => 7]));
+
+        $this->assertStringContainsString('this merges feature', (string) $this->refusal('gh pr merge feature --squash'));
+        $this->assertNull($this->refusal('gh pr create --title "Fix the merge of 7 carts"'));
 
         $this->git('switch feature');
         $this->assertStringContainsString('feature.php', $this->toReview($this->refusal('gh pr merge 7 --squash')));
