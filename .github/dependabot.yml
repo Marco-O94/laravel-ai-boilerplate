@@ -27,6 +27,10 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 5
+    # These must move together, with "vp migrate": Dependabot does not update the "vite" override.
+    ignore:
+      - dependency-name: "vite-plus"
+      - dependency-name: "vite"
     groups:
       npm:
         update-types:
