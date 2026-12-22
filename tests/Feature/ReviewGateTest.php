@@ -40,7 +40,9 @@ class ReviewGateTest extends TestCase
         $commands = [
             'git status', 'git stash push', 'git --no-pager stash push', 'git commit -m "Document git push"', 'grep -rn "git push" .',
             'cat deploy.sh', 'git add deploy.sh', 'npm run build', 'gh pr view 1', 'gh api repos/a/b/pulls/1/merge', 'cloud deploy:monitor', 'vercel logs',
-            "git commit -F - <<'EOF'\nDocument\ngit push\nEOF",
+            "git commit -F - <<'EOF'\nDocument\ngit push\nEOF", "git commit -m \"\$(cat <<'EOF'\nDocument\ngit push\nEOF\n)\"",
+            'grep -rn "npm run build\|git push" .', 'git commit -m "Refuse to publish (git push)"', "git commit -m 'Title\n\ngit push'",
+            'gh api -X GET repos/a/b/contents/c -f ref=main', "gh api graphql -f query='{ mergeable }'", "cat > run.sh <<'EOF'\ngit push\nEOF",
         ];
 
         foreach ($commands as $command) {
@@ -61,6 +63,10 @@ class ReviewGateTest extends TestCase
             'cloud deploy', 'php artisan deploy', 'npm run deploy', 'npm --prefix . run deploy', 'railway up', 'npx vercel', 'vercel --prod',
             'npx wrangler pages deploy', './deploy.sh', 'bash scripts/deploy.sh',
             'npx -y vercel --prod', 'npx wrangler@latest deploy', 'timeout 60 git push', 'GIT_SSH_COMMAND="ssh -i k" git push', 'bash -c "git push"',
+            "cat <<EOF && git push\nx\nEOF", "bash <<'EOF'\ngit push\nEOF", "git commit -m \"\$(cat <<'EOF'\nx\nEOF\n)\" && git push origin \"main\"",
+            'bash -lc "cd . && git push"', 'bash -c "true" && git push origin "main"', 'if ! git push; then true; fi', 'until git push; do true; done', 'eval "git push"',
+            "git \\\n push", 'sudo -E git push', 'gh api repos/a/b/releases -f tag_name=v1', 'cloud -n deploy',
+            "gh api graphql -f query='mutation { mergePullRequest }'",
             'if true; then git push; fi', '{ git push; }', 'vendor/bin/sail npm run deploy', 'npm run deploy:staging',
         ];
 
@@ -69,6 +75,34 @@ class ReviewGateTest extends TestCase
         }
 
         $this->assertStringContainsString('needs a git repository', (string) $this->refusal('', 'mcp__github__push_files'));
+    }
+
+    public function test_an_mcp_tool_cannot_send_files_past_the_checks(): void
+    {
+        $this->addRemote();
+        $this->git('remote add github https://github.com/a/b.git');
+
+        $this->assertStringContainsString('nobody checked', (string) $this->refusal('', 'mcp__github__push_files', input: ['owner' => 'a', 'repo' => 'b']));
+        $this->assertNull($this->refusal('', 'mcp__github__push_files', input: ['owner' => 'a', 'repo' => 'notes']));
+    }
+
+    public function test_a_pull_request_is_checked_out_and_reviewed_before_it_is_merged(): void
+    {
+        $this->addRemote();
+        $this->assertNull($this->refusal('git push'));
+        $main = trim($this->git('branch --show-current'));
+        $this->git('switch -c feature');
+        $this->commit('feature.php');
+        $this->git('push -u origin feature HEAD:refs/pull/7/head');
+        $this->git("switch $main");
+
+        $this->assertStringContainsString('the pull request 7', (string) $this->refusal('gh pr merge 7 --squash'));
+        $this->assertStringContainsString('the pull request 7', (string) $this->refusal('gh api -X PUT repos/a/b/pulls/7/merge'));
+        $this->assertStringContainsString('the pull request 7', (string) $this->refusal('', 'mcp__github__merge_pull_request', input: ['pullNumber' => 7]));
+
+        $this->git('switch feature');
+        $this->assertStringContainsString('feature.php', $this->toReview($this->refusal('gh pr merge 7 --squash')));
+        $this->assertNull($this->refusal('gh pr merge 7 --squash'));
     }
 
     public function test_commits_are_reviewed_once_before_they_are_published(): void
@@ -139,11 +173,46 @@ class ReviewGateTest extends TestCase
     {
         $this->git('branch other');
 
-        $this->assertStringContainsString('the branch other', (string) $this->refusal('git push origin other'));
-        $this->assertStringContainsString('the branch other', (string) $this->refusal('git push origin other:main'));
-        $this->assertStringContainsString('the branch other', (string) $this->refusal("git push origin 'other'"));
-        $this->assertStringContainsString('every branch', (string) $this->refusal('git push --all'));
+        $this->assertStringContainsString('this pushes other', (string) $this->refusal('git push origin other'));
+        $this->assertStringContainsString('this pushes other', (string) $this->refusal('git push origin other:main'));
+        $this->assertStringContainsString('this pushes other', (string) $this->refusal("git push origin 'other'"));
+        $this->assertStringContainsString('more than the current branch', (string) $this->refusal('git push --all'));
         $this->assertStringContainsString('changes the branch', (string) $this->refusal('git merge other && git push'));
+        $this->toReview($this->refusal('git push -u origin reset-password'));
+    }
+
+    public function test_commits_outside_the_current_branch_are_not_published(): void
+    {
+        $this->addRemote();
+        $this->git('tag old');
+        $this->git('switch -c other');
+        $this->commit('other.php');
+        $this->git('tag new');
+        $this->git('switch -');
+
+        foreach (['refs/heads/other', trim($this->git('rev-parse other')).':refs/heads/x', 'new'] as $source) {
+            $this->assertStringContainsString('only the current branch', (string) $this->refusal("git push origin $source"), $source);
+        }
+
+        $this->assertStringContainsString('more than the current branch', (string) $this->refusal('git push --tags'));
+        $this->assertStringContainsString('more than the current branch', (string) $this->refusal("git push origin 'refs/heads/*'"));
+        $this->assertNull($this->refusal('git push origin old'));
+    }
+
+    public function test_a_branch_that_follows_a_local_one_is_not_published(): void
+    {
+        $this->addRemote();
+        $this->commit('local.php');
+        $this->git('switch -c feature --track '.trim($this->git('branch --show-current')));
+
+        $this->assertStringContainsString('local.php', $this->toReview($this->refusal('git push origin feature')));
+    }
+
+    public function test_deleting_a_remote_branch_needs_no_review(): void
+    {
+        $this->write('draft.php', '');
+
+        $this->assertNull($this->refusal('git push origin --delete old'));
     }
 
     public function test_it_follows_the_agent_to_a_worktree_but_not_to_another_project(): void
@@ -191,12 +260,16 @@ class ReviewGateTest extends TestCase
         return $this->git($match[1]);
     }
 
-    /** The reason why the hook refuses the call, or null when it lets it through. */
-    private function refusal(string $command, string $tool = 'Bash', ?string $cwd = null): ?string
+    /**
+     * The reason why the hook refuses the call, or null when it lets it through.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    private function refusal(string $command, string $tool = 'Bash', ?string $cwd = null, array $input = []): ?string
     {
         $output = Process::path($this->project)
             ->env(['PATH' => $this->project.PATH_SEPARATOR.getenv('PATH')])
-            ->input((string) json_encode(['tool_name' => $tool, 'tool_input' => ['command' => $command], 'cwd' => $cwd ?? $this->project]))
+            ->input((string) json_encode(['tool_name' => $tool, 'tool_input' => ['command' => $command, ...$input], 'cwd' => $cwd ?? $this->project]))
             ->run([PHP_BINARY, '-n', '.claude/hooks/review-gate.php'])
             ->throw()
             ->output();

@@ -10,14 +10,14 @@
  * pass and the agent has been told to review the commits. Commits that come after that need a review of their own.
  *
  * shortcut: it cannot tell whether the agent did the review, does not follow a "cd" in the command to another worktree,
- * and does not see a push from a terminal. For those there is the CI.
+ * takes what one remote has as published on all of them, and does not see a push from a terminal. For those there is the CI.
  */
 
-// Only at the start of a command: a text that mentions "git push" publishes nothing.
+// Only at the start of a command and not in quotes: a text that mentions "git push" publishes nothing.
 const PUBLISHES = <<<'REGEX'
-~(?:^|[;&|({\n])\s*
+~(?:"(?:[^"\\]|\\.)*"|'[^']*')(*SKIP)(*F) | (?:^|[;&|({`\n])\s*
 (?:(?:
-    \w+=(?:"[^"]*"|'[^']*'|\S*) | sudo|env|time|command|exec|nohup|then|do|else|php|(?:\S*/)?sail | timeout\s+\S+
+    \w+=(?:"[^"]*"|'[^']*'|\S*) | (?:sudo|env)(?:\s+-\S+)* | !|if|elif|while|until|eval|time|command|exec|nohup|then|do|else|php|(?:\S*/)?sail | timeout\s+\S+
     | (?:npx|bunx|pnpx|(?:pnpm|yarn)\s+dlx)(?:\s+-\S+)* | (?:bash|sh|zsh)(?:\s+-\w+)*
 )\s+["']?)*
 (?:[^\s;&|"']*/)?
@@ -26,10 +26,11 @@ const PUBLISHES = <<<'REGEX'
     | gh (?:\s+-\S+\s+\S+)* \s+(?:
         pr (?:\s+-\S+\s+\S+)* \s+(?:create|merge)\b
         | release\s+create\b | workflow\s+run\b | repo\s+create\b.*--push\b
-        | api\b (?=.*(?:-X|--method)[\s=]*(?:PUT|POST|PATCH)) .*(?:merge|/refs|/contents|/releases|/dispatches)
+        | api\b (?!.*(?:-X|--method)[\s=]*GET) (?!.*\bgraphql\b(?!.*\bmutation\b))
+            (?=.*(?:(?:-X|--method)[\s=]*(?:PUT|POST|PATCH)|\s-[fF]|\s--(?:raw-)?field\b|\s--input\b)) .*(?:merge|/refs|/contents|/releases|/dispatches)
     )
     | glab\s+mr\s+(?:create|merge)\b
-    | (?:cloud|vapor|forge|fly|flyctl|netlify|railway|wrangler|dep|artisan) (?:@\S+)? (?:\s+pages)? \s+(?:deploy|ship)(?![\w:-])
+    | (?:cloud|vapor|forge|fly|flyctl|netlify|railway|wrangler|dep|artisan) (?:@\S+)? (?:\s+-\S+)* (?:\s+pages)? \s+(?:deploy|ship)(?![\w:-])
     | (?:npm|pnpm|yarn|bun|composer) (?:\s+-\S+(?:\s+[^\s-]\S*)?)*? (?:\s+run)? \s+(?:deploy|ship|release)(?::(?!monitor|status|list|logs)[\w-]+)?(?![\w:-])
     | railway (?:@\S+)? \s+up\b
     | vercel (?:@\S+)? (?!\s+(?:dev|env|ls|list|logs|link|login|whoami|pull|build|inspect|help|--help|--version)\b) (?![\w.@-])
@@ -40,7 +41,7 @@ const PUBLISHES = <<<'REGEX'
 REGEX;
 
 // What these leave in HEAD is not what the hook sees, because it looks before the command runs.
-const MOVES_HEAD = '~\bgit\b[^;&|\n]*\s(?:am|checkout|cherry-pick|commit|merge|pull|rebase|reset|revert|switch)\b~';
+const MOVES_HEAD = '~\bgit(?:\s+(?:-[Cc]\s+(?:"[^"]*"|\'[^\']*\'|\S+)|-\S+))*\s+(?:am|checkout|cherry-pick|commit|merge|pull|rebase|reset|revert|switch)(?![\w-])~';
 
 const REVIEW = <<<'TEXT'
 Not published yet. The automatic checks pass, but these changes need a review first:
@@ -60,18 +61,27 @@ $call = json_decode((string) stream_get_contents(STDIN), true) ?: [];
 $command = '';
 $pushes = [];
 $isPush = false;
+$tool = (string) ($call['tool_name'] ?? '');
+$input = $call['tool_input'] ?? [];
 
-if (in_array($call['tool_name'] ?? '', ['Bash', 'PowerShell'], true)) {
-    // Without the here-documents: they are text, such as the message of a commit.
-    $command = preg_replace('~<<-?\s*(["\']?)(\w+)\1.*?\n\s*\2\b~s', '', (string) ($call['tool_input']['command'] ?? ''));
+if (in_array($tool, ['Bash', 'PowerShell'], true)) {
+    $command = (string) ($input['command'] ?? '');
+    $command = preg_replace([
+        '~\\\\\n~',
+        // The here-documents are text, such as the message of a commit, unless a shell reads them.
+        '~(?<![\w.-])(?:ba|z)?sh(?!\S)[^\n;&|]*<<(*SKIP)(*F)|<<-?\s*(["\']?)(\w+)\1([^\n]*)(?:\n.*?)??\n\s*\2\b~s',
+        // What a shell gets in quotes are commands.
+        '~((?<![\w.-])(?:(?:ba|z)?sh\b[^\n;&|"\']*\s-\w*c|eval)\s+)(["\'])(.*?)(?<!\\\\)\2~s',
+    ], [' ', '$3', "$1\n$3\n"], $command) ?? $command;
 
-    if (! preg_match_all(PUBLISHES, (string) $command, $matches, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL)) {
+    if (! preg_match_all(PUBLISHES, $command, $matches, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL)) {
         exit(0);
     }
 
     $pushes = array_filter(array_column($matches, 'push'), is_string(...));
+    $pushes = array_map(fn (string $push): array => preg_split('/[\s"\')}]+/', $push, -1, PREG_SPLIT_NO_EMPTY) ?: [], $pushes);
     $isPush = count($pushes) === count($matches);
-} elseif (preg_match('~__(get|list|search|read)[_-]~', (string) ($call['tool_name'] ?? ''))) {
+} elseif (preg_match('~__(get|list|search|read)[_-]~', $tool)) {
     // The matcher lets through every tool of an MCP server whose name speaks of publishing.
     exit(0);
 }
@@ -95,33 +105,64 @@ if (is_dir($call['cwd'] ?? '')) {
     $root = git('rev-parse --show-toplevel') ?? $project;
 }
 
+// The tool of an MCP server can work on another repository.
+if (isset($input['owner'], $input['repo']) && stripos((string) git('remote -v'), $input['owner'].'/'.$input['repo']) === false) {
+    exit(0);
+}
+
+if (preg_match('~push_files|create_or_update_file~', $tool)) {
+    refuse('Not published: this tool sends files that nobody checked. Commit them here, then use "git push".');
+}
+
+$updates = array_filter($pushes, fn (array $words): bool => array_intersect($words, ['--delete', '-d']) === []);
+
+if ($isPush && $updates === []) {
+    exit(0);
+}
+
 $head = git('rev-parse --verify HEAD');
 
 if ($head === null || git('status --porcelain') !== '') {
     refuse('Not published: there are changes that are not committed, and only commits are checked. Commit what belongs to the work in a command of its own, then publish in another one. If you do not know whether a file belongs, ask the user. "git stash -u" puts the rest aside.');
 }
 
-if (preg_match(MOVES_HEAD, (string) $command)) {
+if (preg_match(MOVES_HEAD, $command)) {
     refuse('Not published: this command changes the branch before it publishes, so the checks would see the old commits. Run that part first, in a command of its own, then publish in another one.');
 }
 
-foreach ($pushes as $arguments) {
-    $words = preg_split('/[\s"\')}]+/', $arguments, -1, PREG_SPLIT_NO_EMPTY);
+$remotes = explode("\n", (string) git('remote'));
 
-    if (array_intersect($words, ['--delete', '-d']) !== []) {
-        continue;
+foreach ($updates as $words) {
+    if (preg_grep('~^--(?:all|branches|mirror)$|\*~', $words) || (in_array('--tags', $words, true) && git('tag --no-merged HEAD') !== '')) {
+        refuse('Not published: this pushes more than the current branch, which is all that the checks see. Name what to push, one branch or tag at a time.');
     }
 
-    if (array_intersect($words, ['--all', '--branches', '--mirror']) !== []) {
-        refuse('Not published: this pushes every branch, but the checks see only the current one. Push the branches one at a time.');
-    }
+    foreach (array_diff($words, $remotes) as $word) {
+        $source = explode(':', ltrim($word, '+'))[0];
+        $commit = $source === '' || $source[0] === '-' ? null : git('rev-parse --verify '.escapeshellarg($source.'^{commit}'));
 
-    foreach ($words as $word) {
-        $branch = explode(':', ltrim($word, '+'))[0];
-
-        if ($branch !== git('branch --show-current') && git('rev-parse --verify '.escapeshellarg('refs/heads/'.$branch)) !== null) {
-            refuse("Not published: this pushes the branch $branch, but the checks see only the current one. Run \"git switch\" to it first, in a command of its own.");
+        if ($commit === null || $source === git('branch --show-current')) {
+            continue;
         }
+
+        if (! isAncestor($commit, (string) $head) || git('rev-parse --verify '.escapeshellarg('refs/heads/'.$source)) !== null) {
+            refuse("Not published: this pushes $source, but the checks see only the current branch. Run \"git switch\" to its branch first, in a command of its own.");
+        }
+    }
+}
+
+$isMerge = preg_match('~\b[pm]r\b[^;&|\n]*\bmerge\b|/merge\b~', $command) || str_contains($tool, 'merge');
+$pull = $input['pullNumber'] ?? $input['pull_number'] ?? $input['merge_request_iid'] ?? null;
+
+if ($pull === null && preg_match('~\b[pm]r\b[^;&|\n]*\bmerge\b[^;&|\n]*?[\s/](\d+)(?![\w-])|/pulls/(\d+)/merge\b~', $command, $match)) {
+    $pull = end($match);
+}
+
+if ($isMerge && $pull !== null) {
+    $commit = strtok((string) git(sprintf('ls-remote origin refs/pull/%1$d/head refs/merge-requests/%1$d/head', $pull)), "\t");
+
+    if ($commit !== false && $commit !== $head) {
+        refuse("Not published: this merges the pull request $pull, but the checks see only the current commit. Run \"gh pr checkout $pull\" (\"glab mr checkout $pull\" on GitLab) first, in a command of its own.");
     }
 }
 
@@ -132,7 +173,8 @@ if ($reviewed === $head) {
     exit(0);
 }
 
-$published = published();
+// The upstream of a pull request is its own branch. What counts is what the main branch does not have yet.
+$published = published($isMerge);
 
 if ($isPush && $published === $head) {
     exit(0);
@@ -170,9 +212,12 @@ if ($base === $head) {
 refuse(sprintf(REVIEW, 'git log -p --cc --reverse '.($base === null ? $head : "$base..$head")));
 
 /** The last commit that the remote has too, as far as this clone knows. */
-function published(): ?string
+function published(bool $isMerge): ?string
 {
-    foreach (['@{upstream}', 'origin/HEAD', 'origin/main', 'origin/master'] as $remote) {
+    // A branch can also follow a local one, which is not published.
+    $upstream = $isMerge ? '' : (string) git('rev-parse --symbolic-full-name '.escapeshellarg('@{upstream}'));
+
+    foreach ([str_starts_with($upstream, 'refs/remotes/') ? $upstream : '', 'origin/HEAD', 'origin/main', 'origin/master'] as $remote) {
         $commit = git('merge-base HEAD '.escapeshellarg($remote));
 
         if ($commit !== null) {
