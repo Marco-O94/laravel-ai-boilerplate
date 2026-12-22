@@ -66,6 +66,7 @@ export default defineConfig({
             'resources/views/mail/*',
             // Written by boost:install and boost:update.
             '.agents/**',
+            '.ai/**',
             '.claude/**',
             '.codex/**',
             '.mcp.json',
