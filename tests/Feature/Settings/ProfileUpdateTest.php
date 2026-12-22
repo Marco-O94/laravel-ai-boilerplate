@@ -30,6 +30,7 @@ class ProfileUpdateTest extends TestCase
             ->patch(route('profile.update'), [
                 'name' => 'Test User',
                 'email' => 'test@example.com',
+                'current_password' => 'password',
             ]);
 
         $response
@@ -52,6 +53,7 @@ class ProfileUpdateTest extends TestCase
             ->patch(route('profile.update'), [
                 'name' => 'Test User',
                 'email' => 'Test@Example.com',
+                'current_password' => 'password',
             ])
             ->assertSessionHasNoErrors();
 
@@ -65,6 +67,72 @@ class ProfileUpdateTest extends TestCase
         ]);
 
         $this->assertAuthenticatedAs($user);
+    }
+
+    public function test_email_cannot_be_changed_without_the_current_password()
+    {
+        $user = User::factory()->create();
+        $original = $user->email;
+
+        foreach ([[], ['current_password' => 'wrong-password']] as $extra) {
+            $this
+                ->actingAs($user)
+                ->from(route('profile.edit'))
+                ->patch(route('profile.update'), [
+                    'name' => 'Test User',
+                    'email' => 'attacker@example.com',
+                    ...$extra,
+                ])
+                ->assertSessionHasErrors('current_password')
+                ->assertRedirect(route('profile.edit'));
+        }
+
+        $this->assertSame($original, $user->refresh()->email);
+        $this->assertNotNull($user->email_verified_at);
+    }
+
+    public function test_password_guesses_on_email_change_are_rate_limited()
+    {
+        $user = User::factory()->create();
+
+        $attempt = fn () => $this->actingAs($user)->patch(route('profile.update'), [
+            'name' => 'Test User',
+            'email' => 'attacker@example.com',
+            'current_password' => 'wrong-password',
+        ]);
+
+        for ($i = 0; $i < 6; $i++) {
+            $attempt()->assertSessionHasErrors('current_password');
+        }
+
+        $attempt()->assertTooManyRequests();
+    }
+
+    public function test_changing_the_password_logs_out_other_sessions()
+    {
+        $user = User::factory()->admin()->create();
+
+        // First request records the password hash in this session.
+        $this->actingAs($user)->get(route('dashboard'))->assertOk();
+
+        // The password changes from another device.
+        $user->forceFill(['password' => 'a-new-password'])->save();
+
+        $this->get(route('dashboard'))->assertRedirect(route('login'));
+        $this->assertGuest();
+    }
+
+    public function test_changing_the_password_keeps_the_current_session()
+    {
+        $this->actingAs(User::factory()->create())->get(route('profile.edit'))->assertOk();
+
+        $this->put(route('user-password.update'), [
+            'current_password' => 'password',
+            'password' => 'a-new-password',
+            'password_confirmation' => 'a-new-password',
+        ])->assertSessionHasNoErrors();
+
+        $this->get(route('profile.edit'))->assertOk();
     }
 
     public function test_email_must_be_unique_regardless_of_case()

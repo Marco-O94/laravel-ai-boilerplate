@@ -1,5 +1,6 @@
 import { Form, Head, usePage } from '@inertiajs/react';
 import { Link } from '@inertiajs/react';
+import { useState } from 'react';
 import ProfileController from '@/actions/App/Http/Controllers/Settings/ProfileController';
 import DeleteUser from '@/components/delete-user';
 import Heading from '@/components/heading';
@@ -23,6 +24,7 @@ export default function Profile({
     status?: string;
 }) {
     const { auth } = usePage<PageProps>().props;
+    const [email, setEmail] = useState(auth.user.email);
 
     return (
         <>
@@ -72,7 +74,10 @@ export default function Profile({
                                     id="email"
                                     type="email"
                                     className="mt-1 block w-full"
-                                    defaultValue={auth.user.email}
+                                    value={email}
+                                    onChange={(event) =>
+                                        setEmail(event.target.value)
+                                    }
                                     name="email"
                                     required
                                     autoComplete="username"
@@ -84,6 +89,37 @@ export default function Profile({
                                     message={errors.email}
                                 />
                             </div>
+
+                            {(email !== auth.user.email ||
+                                errors.current_password) && (
+                                <div className="grid gap-2">
+                                    <Label htmlFor="current_password">
+                                        Current password
+                                    </Label>
+
+                                    <Input
+                                        id="current_password"
+                                        type="password"
+                                        className="mt-1 block w-full"
+                                        name="current_password"
+                                        required
+                                        autoComplete="current-password"
+                                        aria-describedby="current_password_hint"
+                                    />
+
+                                    <p
+                                        id="current_password_hint"
+                                        className="text-sm text-muted-foreground"
+                                    >
+                                        Required to change your email address.
+                                    </p>
+
+                                    <InputError
+                                        className="mt-2"
+                                        message={errors.current_password}
+                                    />
+                                </div>
+                            )}
 
                             {mustVerifyEmail &&
                                 auth.user.email_verified_at === null && (
