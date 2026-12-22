@@ -64,6 +64,11 @@ export default defineConfig({
             'composer.json',
             'resources/js/components/ui/*',
             'resources/views/mail/*',
+            // Written by boost:install and boost:update.
+            '.claude/**',
+            '.mcp.json',
+            'CLAUDE.md',
+            'boost.json',
         ],
         sortTailwindcss: {
             functions: ['clsx', 'cn', 'cva'],
